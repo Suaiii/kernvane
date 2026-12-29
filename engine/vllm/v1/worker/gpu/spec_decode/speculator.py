@@ -508,6 +508,8 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
+        from vllm.platforms import current_platform
+
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
@@ -559,15 +561,10 @@ class DraftModelSpeculator(BaseSpeculator):
                         )
                     )
                     if 1 <= _n_eff <= _w_kn.shape[1]:
-                        from vllm import _custom_ops as _vops
-                        from vllm_metax.ops.c550_qwen4_ops import (
-                            get_qwen4_c550_ops,
-                        )
+                        int8_argmax, _ = current_platform.get_oot_draft_argmax_kernels()
+                        if int8_argmax is not None:
+                            from vllm import _custom_ops as _vops
 
-                        _c550_ext = get_qwen4_c550_ops()
-                        if _c550_ext is not None and hasattr(
-                            _c550_ext, "int8_lm_head_argmax_16x128_c550"
-                        ):
                             _m = hidden_states.shape[0]
                             _nb = (_n_eff + 127) // 128
                             _x_q, _x_s, _ = _vops.scaled_int8_quant(
@@ -591,7 +588,7 @@ class DraftModelSpeculator(BaseSpeculator):
                                 dtype=torch.int64,
                                 device=hidden_states.device,
                             )
-                            _c550_ext.int8_lm_head_argmax_16x128_c550(
+                            int8_argmax(
                                 _x_q,
                                 _x_s.view(-1),
                                 _w_kn.t()[:_n_eff],
@@ -633,20 +630,20 @@ class DraftModelSpeculator(BaseSpeculator):
                 and logits.stride(0) % 8 == 0
                 and (logits.data_ptr() & 15) == 0
             ):
-                from vllm_metax.ops.c550_qwen4_ops import (
-                    get_qwen4_c550_ops,
-                )
-
-                _c550_ext = get_qwen4_c550_ops()
-                if _c550_ext is not None and hasattr(
-                    _c550_ext, "argmax_bf16_vocab_c550"
-                ):
+                _, bf16_argmax = current_platform.get_oot_draft_argmax_kernels()
+                if bf16_argmax is not None:
                     _m, _v = logits.shape
                     _nb = (_v + 4095) // 4096
-                    _tv = torch.empty((_m, _nb), dtype=torch.float32, device=logits.device)
-                    _ti = torch.empty((_m, _nb), dtype=torch.int32, device=logits.device)
-                    sampled = torch.empty((_m,), dtype=torch.int64, device=logits.device)
-                    _c550_ext.argmax_bf16_vocab_c550(logits, _tv, _ti, sampled)
+                    _tv = torch.empty(
+                        (_m, _nb), dtype=torch.float32, device=logits.device
+                    )
+                    _ti = torch.empty(
+                        (_m, _nb), dtype=torch.int32, device=logits.device
+                    )
+                    sampled = torch.empty(
+                        (_m,), dtype=torch.int64, device=logits.device
+                    )
+                    bf16_argmax(logits, _tv, _ti, sampled)
                 else:
                     sampled = logits.argmax(dim=-1)
             else:

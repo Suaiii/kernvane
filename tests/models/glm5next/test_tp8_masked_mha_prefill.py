@@ -5,6 +5,8 @@
 from pathlib import Path
 import py_compile
 
+from vllm_metax.ops._build import MASKED_MHA_CSRC
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -16,8 +18,8 @@ def test_modified_python_modules_compile():
         REPO_ROOT
         / "vllm_metax/model_executor/layers/attention/_kernvane_prefill_int8_masked_serving.py",
         REPO_ROOT / "vllm_metax/v1/attention/backends/mla/flashmla_sparse.py",
-        REPO_ROOT
-        / "vllm_metax/patch/enhancement/performance/mla_int8_masked_prefill.py",
+        REPO_ROOT / "engine/vllm/model_executor/layers/attention/mla_attention.py",
+        REPO_ROOT / "vllm_metax/platform.py",
         REPO_ROOT / "vllm_metax/patch/enhancement/performance/__init__.py",
     ]
     for path in files:
@@ -57,12 +59,15 @@ def test_dynamic_block_size_slot_mapping_math():
         for logical in (0, 63, 64, page_size - 1, page_size, page_size + 17):
             blk = block_table[logical // page_size]
             slot = blk * row_stride_blk + (logical % page_size)
-            assert slot == blk * row_stride_blk + (logical - (logical // page_size) * page_size)
+            assert slot == blk * row_stride_blk + (
+                logical - (logical // page_size) * page_size
+            )
 
 
 def test_v8_kernel_prefetch_and_tile_causal_fastpath():
-    cu = (
-        REPO_ROOT / "vllm_metax/ops/csrc/attention/mla/masked_mha_ctk64.cu"
+    cu = MASKED_MHA_CSRC.read_text()
+    assert cu == (
+        REPO_ROOT / "packages/kernvane-kernels/csrc/attention/masked_mha_ctk64.cu"
     ).read_text()
     assert "load_mask_words<" in cu
     assert "if (full_kv && (below_diag || !CAUSAL))" in cu

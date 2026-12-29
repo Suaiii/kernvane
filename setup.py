@@ -377,6 +377,13 @@ def get_requirements() -> list[str]:
         requirements = modified_requirements
     else:
         raise ValueError("Unsupported platform, please use CUDA.")
+    # Coordinated builds pin all three wheels to the same checkout.
+    kernel_version = os.environ.get("KERNVANE_KERNELS_VERSION")
+    requirements.append(
+        f"kernvane-kernels=={Version(kernel_version)}"
+        if kernel_version
+        else "kernvane-kernels"
+    )
     return requirements
 
 
@@ -401,12 +408,6 @@ package_data = {
         "py.typed",
         "model_executor/layers/fused_moe/configs/*.json",
         "model_executor/layers/fused_moe/configs/*/*.json",
-        "ops/csrc/*.cu",
-        "ops/csrc/*.cuh",
-        "ops/csrc/*/*.cu",
-        "ops/csrc/*/*.cuh",
-        "ops/csrc/*/*/*.cu",
-        "ops/csrc/*/*/*.cuh",
     ]
 }
 
