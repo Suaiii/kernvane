@@ -9,6 +9,7 @@
 | 任务 | 适用场景 | 完成后你会得到 |
 | --- | --- | --- |
 | [如何启用 Issue #72 的完整单卡基线配置](#full-baseline) | 需要 MTP、14 GiB CPU KV Offload、524288 上下文和 32 并发 | 完整配置服务启动并通过 `/health` |
+| [如何比较单卡 KV 显存预算](#kv-budget) | 短请求并发增加，吞吐却不再增长 | 对照吞吐量、运行数、等待数及缓存占用 |
 | [如何排查常见启动错误](#troubleshooting) | 构建、导入、加载模型或启动服务报错 | 能定位根因并采用最小修复 |
 | [如何停止、重启、清理和升级服务](#lifecycle) | 需要换启动参数、清理显存、重建 wheel | 干净地重启或升级到新提交 |
 
@@ -27,7 +28,7 @@
 
 在单张 C550 上使用与 [Issue #72](https://github.com/ccf-ai-infra/kernvane/issues/72) 对应的完整配置：524288 上下文、32 并发、MTP 推测解码、14 GiB Native CPU KV Offload 和 `FULL_DECODE_ONLY` CUDA Graph。
 
-> 本次验证范围：**服务启动成功，`/health` 返回 200**。没有在完整配置上重新发送第一条请求，也没有复测 Issue #72 的性能数据。
+> 以下启动示例以 `/health` 返回 200 为验收条件。[显存预算对照](#kv-budget) 单独验证短请求吞吐，未覆盖 Issue #72 的完整业务评测。
 
 ### 步骤 1：先停止当前服务
 
@@ -83,7 +84,7 @@ exec python tools/kernvane.py serve \
   --block-size 1120 --prefix-match-unit 16 --enable-prefix-caching \
   --kv-offloading-backend native --kv-offloading-size 14 \
   --max-model-len 524288 --max-num-batched-tokens 32768 --max-num-seqs 32 \
-  --gpu-memory-utilization 0.85 --async-scheduling \
+  --gpu-memory-utilization "${QWEN4_GPU_MEMORY_UTILIZATION:-0.85}" --async-scheduling \
   --engram-config '{"cpu_offload":true}' \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":11,"num_speculative_tokens_per_batch_size":[[1,8,11],[9,16,4],[17,32,3]],"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"int8"}' \
@@ -136,7 +137,57 @@ curl -sS -m 10 http://127.0.0.1:18000/v1/models
 
 预期 `/health` 返回 200，`/v1/models` 包含 `qwen4-35b-a3b`。
 
-**与 Issue #72 的已知差异：** 若未指定 #72 的 48 档 CUDAGraph sizes，默认会使用更多 graph capture 档位，例如捕获后 KV 容量可能为 `7.66 GiB / 913,329 tokens`，与 #72 报告的 `7.32 GiB / 1,135,594 tokens` 有差异；另外 SDK/Torch 版本和权重目录若与 #72 不同，也不要直接把两组容量或性能数字当作等价对比。
+**与 Issue #72 的已知差异**：本页脚本显式指定 17 档图尺寸。历史日志中的 `7.66 GiB / 913,329 tokens` 和 #72 报告的 `7.32 GiB / 1,135,594 tokens` 来自不同配置。对比前请核对实际图尺寸、块大小、软件版本和权重。
+
+<a id="kv-budget"></a>
+
+## 如何比较单卡 KV 显存预算
+
+如果客户端并发数增加，服务端运行请求数却保持不变，且等待数增加、KV 缓存接近满载，可以测试显存预算是否限制了并发。参数 `--gpu-memory-utilization` 控制整个实例的显存预算。权重和工作区等开销会影响 KV 缓存最终可用的空间。
+
+本页脚本默认保留 `0.85`。仅在空闲、独占的测试实例上按以下步骤复测。提高预算会压缩可用显存余量，请先检查 `mx-smi`，并在长文本和混合负载下验证是否发生 OOM 或抢占。
+
+1. 用步骤 3 的脚本启动默认配置，确认模型和端口正确。另开终端，进入同一 Python 环境和仓库根目录，记录环境并测量。
+
+    ```bash
+    python tools/kernvane.py env-check > env-a.json
+    python tools/bench_qwen4_kv_budget.py --port 18000 --output budget-a.json
+    ```
+
+2. 停止本轮服务，确认 GPU 和共享内存已释放。保留同一模型、源码、运行环境和调度参数，只在重启时修改显存预算。服务就绪后再次测量。
+
+    ```bash
+    QWEN4_GPU_MEMORY_UTILIZATION=0.865 /data/start_qwen4_full.sh
+    ```
+
+    在客户端终端运行以下命令。
+
+    ```bash
+    python tools/bench_qwen4_kv_budget.py --port 18000 --output budget-b.json
+    ```
+
+3. 对比每档的 `median_tok_s`，以及各窗口内采样的 `median_running`、`median_waiting` 和 `median_kv_fraction`。结合启动日志的 `Available KV cache memory`、`mx-smi` 的显存余量和真实负载延迟决定是否保留改动。回退时去掉环境变量，重启默认配置。
+
+客户端使用 Python 3.11 及以上版本和 `aiohttp`，连接本机的单个空闲服务。默认依次运行 1、8、16、32 并发。每档 3 轮，每轮预热 10 秒、计时 30 秒。每请求固定输出 512 个 token。按窗口内收到的 token ID 计数，窗口结束后等待在途请求完成并核对用量。请求出错、输出不完整、指标缺失或发生抢占时，本次运行失败。固定提示词有利于投机解码，请另用[混合负载](../developing/production_serving_benchmark.md)验证服务延迟。
+
+工作负载来自 [lingjia-Yu 的单卡复现脚本](https://github.com/lingjia-Yu/kernvane/blob/f0046972b32118fae539949ea8d95dd7a5a3fd17/scripts/repro_qwen4_c550/31_bench_steady_decode.py)。本工具增加逐请求用量校验和服务端队列采样。
+
+### 如何判断是否值得保留
+
+在单张 C550 上用本工具复测 `3e7a3d4`，两档各启动一个独立服务。使用公开的 Qwen4-35B-A3B INT8 权重、MACA 3.10.3.5、Torch `2.13.0+metax3.10.3.3` 和上面的完整配置。下表为三个计时窗口的中位数。运行和等待请求数先在窗口内按秒采样取中位数，再对三个窗口取中位数。
+
+| 客户端数 | 0.85 总吞吐 (tok/s) | 0.865 总吞吐 (tok/s) | 0.85 运行 / 等待 | 0.865 运行 / 等待 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 494.93 | 503.90 | 1 / 0 | 1 / 0 |
+| 8 | 2531.63 | 3039.40 | 7 / 1 | 8 / 0 |
+| 16 | 2520.43 | 2934.87 | 7 / 9 | 8 / 8 |
+| 32 | 2534.43 | 2944.47 | 7 / 25 | 8 / 24 |
+
+本次 GPU KV 缓存从 7.73 增至 8.69 GiB。32 并发时多运行了一个请求，稳态总吞吐提高 16.2%。另按 [PR #83](https://github.com/ccf-ai-infra/kernvane/pull/83) 的方法，每档测三条 524256-token 冷输入。前缀命中均为零，首段延迟中位数分别为 32.744 秒和 32.758 秒，没有明显改善。
+
+在 `1c9191c` 上用原复现脚本做的两轮对照中，8 并发稳态吞吐提高 17.2% 至 19.3%，32 并发提高 14.3% 至 15.0%。32 条自编问答的解码中位速率在两种预算下均约 213 tok/s。对同一批长输入，重启相同配置后也出现过生成文本差异。请单独核验输出质量。
+
+同版本的 KVBench 兼容混合测试为每档独立启动三次服务。每轮 37 条计分请求中，同时满足首段和逐 token 延迟预算的请求数中位数均为 18。最小采样显存余量从 1598 MiB 降至 626 MiB。仅在目标负载确有收益、延迟和显存余量可接受时考虑提高预算。详见[实验记录](../developing/experiments.jsonl)。
 
 <a id="troubleshooting"></a>
 
